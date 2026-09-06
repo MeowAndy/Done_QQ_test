@@ -1,25 +1,28 @@
 // Done_QQ_test.js
 // Yunzai 插件：订阅 QQ 掉线通知，触发掉线时发送邮件 + 群通知
 //
-// 指令：
+// 指令（订阅/取消仅主人可用）：
 //   #订阅掉线帮助
 //   #订阅掉线 QQ [QQ邮箱]
 //   #取消订阅掉线 QQ
 //   #订阅掉线列表
+//   #订阅掉线测试
 //
 // 行为：
-// - 在群里执行 #订阅掉线，会把“当前群”加入该 QQ 的掉线通知群。
+// - 在群里执行 #订阅掉线，会把"当前群"加入该 QQ 的掉线通知群。
 // - 私聊执行 #订阅掉线，只订阅邮件，不绑定群。
 // - 邮箱不写时默认 QQ@qq.com。
-// - 当监听到 Yunzai/NapCat/OneBot 的掉线/断开/登录失效类事件时：
-//   1) 发邮件给订阅邮箱；
-//   2) 给所有订阅群发送“xxx号掉线了”的群通知。
+// - 掉线触发链路（按可靠性排序，均不经过逐条消息的插件分发）：
+//   1) global.DoneQQOfflineNotify(payload) 钩子 —— micro-plugin 的 OneBotv11 适配器
+//      在 bot close 时已内置调用；也可由其他适配器/脚本主动调用。
+//   2) Bot 事件总线直挂 —— TRSS 的 bot_offline 会被适配器改写成 system.offline 事件，
+//      micro 适配器则发 notice.offline；直接 Bot.on('system'/'notice') 监听，
+//      普通聊天消息不经过这里，零额外开销。
+//   3) 文本匹配 —— 匹配"下线通知：你的帐号当前登录已失效"这类聊天消息（消息插件内，
+//      正则锚定，仅命中特定文本）。
+// - 同一 QQ 掉线 3 分钟内只通知一次（防止反复掉线轰炸）。
 //
-// 注意：不同 Yunzai/NapCat 版本掉线事件字段不同，本插件兼容多种字段。
-// 若你的 Yunzai 已有“发给主人掉线通知”的源码函数，最稳方案是把 sendOfflineNotifications(info)
-// 插入到那条给主人通知的逻辑旁边；本文件也保留 notice 事件监听兜底。
-//
-// 邮件依赖：npm i nodemailer
+// 邮件依赖：pnpm i nodemailer（Yunzai 根目录执行）
 // SMTP 环境变量：
 //   YZ_OFFLINE_MAIL_HOST=smtp.qq.com
 //   YZ_OFFLINE_MAIL_PORT=465
@@ -27,9 +30,23 @@
 //   YZ_OFFLINE_MAIL_USER=发件QQ邮箱@qq.com
 //   YZ_OFFLINE_MAIL_PASS=QQ邮箱SMTP授权码
 //   YZ_OFFLINE_MAIL_FROM=掉线通知 <发件QQ邮箱@qq.com>
+//   YZ_OFFLINE_MAIL_TLS_INSECURE=true   # 仅自签名 SMTP 需要，默认校验证书
 
 import fs from 'fs'
 import path from 'path'
+
+// ============ SMTP 邮件配置（改这里，环境变量可覆盖） ============
+const SMTP_CONFIG = {
+  // 发件邮箱（QQ 邮箱需在设置里开启 SMTP 并生成授权码）
+  user: '你的发件邮箱@qq.com',
+  // SMTP 授权码（不是 QQ 密码）
+  pass: '你的SMTP授权码',
+  // SMTP 服务器与端口
+  host: 'smtp.qq.com',
+  port: 465,
+  secure: true
+}
+// ==================================================
 
 const PLUGIN_NAME = 'QQ掉线邮件群通知'
 const DATA_DIR = path.join(process.cwd(), 'plugins', 'data')
@@ -47,7 +64,9 @@ function loadData () {
     if (!data.subscriptions || typeof data.subscriptions !== 'object') data.subscriptions = {}
     return data
   } catch (err) {
-    logger?.error?.(`[${PLUGIN_NAME}] 读取订阅配置失败：${err.message}`)
+    // 订阅文件损坏时先留档，避免下次保存把原数据彻底覆盖丢失。
+    try { fs.copyFileSync(DATA_FILE, `${DATA_FILE}.corrupt-${Date.now()}`) } catch {}
+    logger?.error?.(`[${PLUGIN_NAME}] 读取订阅配置失败（已留档 .corrupt-*）：${err.message}`)
     return { subscriptions: {} }
   }
 }
@@ -168,44 +187,69 @@ function safeJson (obj) {
   }
 }
 
+function escapeHtml (value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 async function getMailer () {
+  // 全局复用同一个 SMTP 连接：每次发信都新建连接并登录，会触发 QQ 邮箱的
+  // 535 "login frequency limited"（短时间高频登录限制）。
+  if (global.__doneQQMailer) return global.__doneQQMailer
+
   let nodemailer
   try {
     nodemailer = (await import('nodemailer')).default
   } catch (err) {
-    throw new Error('缺少 nodemailer，请在 Yunzai 目录执行：npm i nodemailer')
+    throw new Error('缺少 nodemailer，请在 Yunzai 目录执行：pnpm i nodemailer')
   }
 
-  const host = process.env.YZ_OFFLINE_MAIL_HOST || process.env.SMTP_HOST || 'smtp.qq.com'
-  const port = Number(process.env.YZ_OFFLINE_MAIL_PORT || process.env.SMTP_PORT || 465)
-  const secureRaw = String(process.env.YZ_OFFLINE_MAIL_SECURE || process.env.SMTP_SECURE || 'true').toLowerCase()
-  const secure = secureRaw === 'true' || secureRaw === '1' || port === 465
-  const user = process.env.YZ_OFFLINE_MAIL_USER || process.env.SMTP_USER
-  const pass = process.env.YZ_OFFLINE_MAIL_PASS || process.env.SMTP_PASS
+  const env = (key, fallback) => process.env[key] ?? fallback
+  const secureRaw = String(env('YZ_OFFLINE_MAIL_SECURE', SMTP_CONFIG.secure)).toLowerCase()
+  const secure = secureRaw === 'true' || secureRaw === '1' || Number(env('YZ_OFFLINE_MAIL_PORT', SMTP_CONFIG.port)) === 465
+  const tlsInsecure = String(env('YZ_OFFLINE_MAIL_TLS_INSECURE', '')).toLowerCase()
+  const rejectUnauthorized = !(tlsInsecure === 'true' || tlsInsecure === '1')
+  const user = env('YZ_OFFLINE_MAIL_USER', SMTP_CONFIG.user)
+  const pass = env('YZ_OFFLINE_MAIL_PASS', SMTP_CONFIG.pass)
 
   if (!user || !pass) {
-    throw new Error('SMTP 未配置：请设置 YZ_OFFLINE_MAIL_USER / YZ_OFFLINE_MAIL_PASS')
+    throw new Error('SMTP 未配置：请在插件顶部 SMTP_CONFIG 里填写 user / pass')
   }
 
-  return nodemailer.createTransport({ host, port, secure, auth: { user, pass }, tls: { rejectUnauthorized: false } })
+  const host = env('YZ_OFFLINE_MAIL_HOST', SMTP_CONFIG.host)
+  const port = Number(env('YZ_OFFLINE_MAIL_PORT', SMTP_CONFIG.port))
+  // pool 模式：进程内只登录一次，所有邮件复用同一条已认证连接，
+  // 彻底避免 QQ 邮箱对频繁重新登录的 535 限制。
+  global.__doneQQMailer = nodemailer.createTransport({
+    host, port, secure, auth: { user, pass },
+    pool: true,
+    maxConnections: 1,
+    maxMessages: 200,
+    tls: { rejectUnauthorized }
+  })
+  return global.__doneQQMailer
 }
 
 async function sendOfflineMail ({ qq, email, reason, event }) {
   const mailer = await getMailer()
   const now = new Date().toLocaleString('zh-CN', { hour12: false })
-  const fromUser = process.env.YZ_OFFLINE_MAIL_USER || process.env.SMTP_USER
+  const fromUser = process.env.YZ_OFFLINE_MAIL_USER || SMTP_CONFIG.user
   const from = process.env.YZ_OFFLINE_MAIL_FROM || process.env.SMTP_FROM || fromUser
   const subject = `QQ 掉线通知：${qq}`
   const text = `${buildOfflineText({ qq, reason, timeText: now })}\n\n原始事件摘要：\n${safeJson(event)}`
   const html = `
   <div style="font-family:Arial,'Microsoft YaHei',sans-serif;line-height:1.7">
     <h2>⚠️ QQ 掉线通知</h2>
-    <p><b>监控账号：</b>${qq}</p>
-    <p><b>掉线时间：</b>${now}</p>
-    <p><b>掉线原因：</b>${reason || '检测到账号下线/连接断开'}</p>
+    <p><b>监控账号：</b>${escapeHtml(qq)}</p>
+    <p><b>掉线时间：</b>${escapeHtml(now)}</p>
+    <p><b>掉线原因：</b>${escapeHtml(reason || '检测到账号下线/连接断开')}</p>
     <p>请及时检查 NapCat / QQ 登录状态。</p>
     <hr>
-    <pre style="white-space:pre-wrap;background:#f6f8fa;padding:12px;border-radius:8px">${safeJson(event)}</pre>
+    <pre style="white-space:pre-wrap;background:#f6f8fa;padding:12px;border-radius:8px">${escapeHtml(safeJson(event))}</pre>
   </div>`
   await mailer.sendMail({ from, to: email, subject, text, html })
 }
@@ -213,7 +257,7 @@ async function sendOfflineMail ({ qq, email, reason, event }) {
 async function sendTestMail ({ qq, email }) {
   const mailer = await getMailer()
   const now = new Date().toLocaleString('zh-CN', { hour12: false })
-  const fromUser = process.env.YZ_OFFLINE_MAIL_USER || process.env.SMTP_USER
+  const fromUser = process.env.YZ_OFFLINE_MAIL_USER || SMTP_CONFIG.user
   const from = process.env.YZ_OFFLINE_MAIL_FROM || process.env.SMTP_FROM || fromUser
   const subject = `QQ 掉线测试邮件：${qq}`
   const text = [
@@ -225,8 +269,8 @@ async function sendTestMail ({ qq, email }) {
   const html = `
   <div style="font-family:Arial,'Microsoft YaHei',sans-serif;line-height:1.7">
     <h2>🧪 QQ 掉线测试邮件</h2>
-    <p><b>监控账号：</b>${qq}</p>
-    <p><b>发送时间：</b>${now}</p>
+    <p><b>监控账号：</b>${escapeHtml(qq)}</p>
+    <p><b>发送时间：</b>${escapeHtml(now)}</p>
     <p>如果你能收到，说明 SMTP 和订阅邮箱链路正常。</p>
   </div>`
   await mailer.sendMail({ from, to: email, subject, text, html })
@@ -239,12 +283,15 @@ async function sendGroupMsgByAnyBot (groupId, msg, preferredBot) {
   const candidates = []
   if (preferredBot) candidates.push(preferredBot)
   if (global.Bot && typeof global.Bot === 'object') {
-    for (const bot of Object.values(global.Bot)) candidates.push(bot)
+    for (const key of Object.keys(global.Bot)) {
+      const bot = global.Bot[key]
+      // TRSS 的 Bot 对象上还挂有 config/adapter 等非 bot 值，只挑真正像 bot 实例的。
+      if (bot && (typeof bot.pickGroup === 'function' || typeof bot.sendGroupMsg === 'function')) candidates.push(bot)
+    }
   }
 
   for (const bot of candidates) {
     try {
-      if (!bot) continue
       if (typeof bot.pickGroup === 'function') {
         await bot.pickGroup(gid).sendMsg(msg)
         return true
@@ -260,22 +307,33 @@ async function sendGroupMsgByAnyBot (groupId, msg, preferredBot) {
   return false
 }
 
-function extractOfflineInfo (e) {
+function isOfflineEvent (e) {
   const raw = e?.raw || e?.event || e || {}
+  const postType = String(raw.post_type || raw.postType || e?.post_type || '').toLowerCase()
+  // 普通聊天消息不参与掉线判定，避免"我掉线了"这类文本误报。
+  if (postType === 'message' || postType === 'meta') return false
+
   const text = JSON.stringify(raw).toLowerCase()
-
-  const selfId = raw.self_id || raw.selfId || raw.bot_id || raw.botId || e?.self_id || e?.selfId || e?.bot?.uin || e?.bot?.self_id
-  const userId = raw.user_id || raw.userId || e?.user_id || e?.userId
-  const qq = normalizeQQ(selfId || userId)
-
-  const notice = String(raw.notice_type || raw.noticeType || raw.post_type || raw.postType || e?.notice_type || '').toLowerCase()
+  const notice = String(raw.notice_type || raw.noticeType || e?.notice_type || '').toLowerCase()
   const sub = String(raw.sub_type || raw.subType || raw.event_name || raw.eventName || e?.sub_type || '').toLowerCase()
   const msg = String(raw.message || raw.msg || raw.reason || raw.status || e?.message || '').toLowerCase()
 
-  const offlineWords = ['offline', 'disconnect', 'disconnected', 'logout', 'login_expired', '掉线', '下线', '断开', '登录失效', '连接断开']
-  const isOffline = offlineWords.some(w => text.includes(w.toLowerCase()) || notice.includes(w.toLowerCase()) || sub.includes(w.toLowerCase()) || msg.includes(w.toLowerCase()))
+  // 精确命中：TRSS bot_offline(system.offline) / micro(notice.offline) 等
+  if (notice.includes('offline') || sub.includes('offline')) return true
+  // 兜底：仅对 notice/system 事件做关键词判断
+  const offlineWords = ['offline', 'disconnect', 'logout', 'login_expired', 'kicked_offline', '掉线', '下线', '登录失效', '连接断开']
+  return offlineWords.some(w => notice.includes(w) || sub.includes(w) || msg.includes(w) || text.includes(w))
+}
 
-  if (!isOffline || !qq) return null
+function extractOfflineInfo (e) {
+  if (!isOfflineEvent(e)) return null
+  const raw = e?.raw || e?.event || e || {}
+
+  // 掉线的是 bot 账号本身，优先取 self_id；没有 self_id 才退回 user_id。
+  const selfId = raw.self_id || raw.selfId || raw.bot_id || raw.botId || e?.self_id || e?.selfId || e?.bot?.uin || e?.bot?.self_id
+  const userId = raw.user_id || raw.userId || e?.user_id || e?.userId
+  const qq = normalizeQQ(selfId || userId)
+  if (!qq) return null
 
   return {
     qq,
@@ -290,14 +348,15 @@ async function sendOfflineNotifications (info) {
   const sub = data.subscriptions[info.qq]
   if (!sub) return false
 
-  const key = `${info.qq}:${Math.floor(Date.now() / 60000)}`
-  global.__doneQQOfflineNotifyDedup ||= new Set()
-  if (global.__doneQQOfflineNotifyDedup.has(key)) return false
-  global.__doneQQOfflineNotifyDedup.add(key)
-  setTimeout(() => global.__doneQQOfflineNotifyDedup?.delete(key), 10 * 60 * 1000)
+  // 同一 QQ 3 分钟内只通知一次，防止掉线抖动反复轰炸。
+  global.__doneQQOfflineNotifyDedup ||= new Map()
+  const last = global.__doneQQOfflineNotifyDedup.get(info.qq) || 0
+  const now = Date.now()
+  if (now - last < 3 * 60 * 1000) return false
+  global.__doneQQOfflineNotifyDedup.set(info.qq, now)
 
-  const now = new Date().toLocaleString('zh-CN', { hour12: false })
-  const groupText = `⚠️ ${info.qq} 号掉线了\n时间：${now}\n原因：${info.reason || '检测到账号下线/连接断开'}`
+  const timeText = new Date().toLocaleString('zh-CN', { hour12: false })
+  const groupText = `⚠️ ${info.qq} 号掉线了\n时间：${timeText}\n原因：${info.reason || '检测到账号下线/连接断开'}`
 
   if (sub.email) {
     try {
@@ -328,8 +387,8 @@ export class DoneQQOfflineMail extends plugin {
       rule: [
         { reg: '^\\[?\\d{5,12}\\]?\\s*下线通知：你的帐号当前登录已失效，请重新登录。?$', fnc: 'handleOfflineTextMessage' },
         { reg: '^#?订阅掉线帮助$', fnc: 'helpOfflineSubscriptions' },
-        { reg: '^#?订阅掉线\\s+(\\d{5,12})(?:\\s+.+)?$', fnc: 'subscribeOffline' },
-        { reg: '^#?取消订阅掉线\\s+(\\d{5,12})$', fnc: 'unsubscribeOffline' },
+        { reg: '^#?订阅掉线\\s+(\\d{5,12})(?:\\s+.+)?$', fnc: 'subscribeOffline', permission: 'master' },
+        { reg: '^#?取消订阅掉线\\s+(\\d{5,12})$', fnc: 'unsubscribeOffline', permission: 'master' },
         { reg: '^#?订阅掉线测试$', fnc: 'testOfflineSubscriptions' },
         { reg: '^#?订阅掉线列表$', fnc: 'listOfflineSubscriptions' }
       ]
@@ -363,10 +422,11 @@ export class DoneQQOfflineMail extends plugin {
       '📮 QQ 掉线通知订阅帮助',
       '',
       '这个插件用于监控 QQ / NapCat / OneBot 掉线，掉线时自动发邮件，并在已订阅的群里提醒。',
+      '订阅与取消仅主人可用。',
       '',
       '✅ 订阅当前群 + 邮件：',
       '#订阅掉线 监控QQ 收件邮箱',
-      '例：#订阅掉线 123456789 2408736708@qq.com',
+      '例：#订阅掉线 123456789 987654321@qq.com',
       '',
       '✅ 订阅当前群 + 默认 QQ 邮箱：',
       '#订阅掉线 监控QQ',
@@ -375,8 +435,8 @@ export class DoneQQOfflineMail extends plugin {
       '',
       '✅ 使用 @某人 的 QQ 邮箱作为收件人：',
       '#订阅掉线 监控QQ @某人',
-      '例：#订阅掉线 123456789 @2408736708',
-      '实际收件邮箱会解析为：2408736708@qq.com',
+      '例：#订阅掉线 123456789 @7654321',
+      '实际收件邮箱会解析为：987654321@qq.com',
       '',
       '🧪 测试邮件链路：',
       '#订阅掉线测试',
@@ -390,7 +450,7 @@ export class DoneQQOfflineMail extends plugin {
       '群里执行：优先取消当前群提醒；私聊或非当前群订阅时：取消该 QQ 的全部订阅。',
       '',
       '⚠️ 真实掉线触发：',
-      '当 Yunzai 的 OneBotV11 / NapCat 连接断开时，会触发掉线通知 hook，自动调用 global.DoneQQOfflineNotify。'
+      '适配器断开/账号下线事件会自动触发通知；同一 QQ 3 分钟内只通知一次。'
     ].join('\n'))
   }
 
@@ -417,9 +477,10 @@ export class DoneQQOfflineMail extends plugin {
     }
     saveData(data)
 
+    const emailChanged = old.email && old.email !== email ? `\n⚠️ 收件邮箱已从 ${old.email} 更新为 ${email}` : ''
     const groupLine = groupId ? `\n👥 当前群已订阅：${groupId}` : '\n👥 当前是私聊，未绑定群通知'
     const atLine = atQQForMail ? `\n🎯 收件人来源：@${atQQForMail}` : ''
-    return e.reply(`✅ 已订阅 QQ ${qq} 的掉线通知\n📮 收件邮箱：${email}${atLine}${groupLine}`)
+    return e.reply(`✅ 已订阅 QQ ${qq} 的掉线通知\n📮 收件邮箱：${email}${emailChanged}${atLine}${groupLine}`)
   }
 
   async testOfflineSubscriptions (e) {
@@ -442,6 +503,8 @@ export class DoneQQOfflineMail extends plugin {
       } catch (err) {
         results.push(`${qq}: 失败 - ${err.message}`)
       }
+      // QQ 邮箱反垃圾限制：连续快速发信容易触发 535，每封之间留 3 秒。
+      await new Promise(resolve => setTimeout(resolve, 3000))
     }
     return e.reply(`🧪 掉线测试邮件已执行：
 ${results.join('\n')}`)
@@ -480,28 +543,54 @@ ${results.join('\n')}`)
   }
 }
 
-export class DoneQQOfflineMailNotice extends plugin {
-  constructor () {
-    super({
-      name: `${PLUGIN_NAME}-事件监听`,
-      dsc: '监听 OneBot/NapCat 掉线事件并发邮件/群通知',
-      event: 'notice',
-      priority: 1,
-      rule: [
-        { reg: '.*', fnc: 'handleNotice' }
-      ]
-    })
-  }
+// ============ 掉线事件监听：直挂 Bot 事件总线 ============
+// 不注册为消息插件（否则每条聊天消息都会走一遍插件分发+正则），直接监听
+// Bot emitter 的 system/notice 类型（Bot.em 会把 "system.offline." 逐段降级 emit）。
+// 模块可能被热重载多次执行，重挂前先移除旧监听，避免重复通知。
 
-  async handleNotice (e) {
+function handleOfflineBusEvent (e) {
+  try {
+    if (!e || typeof e !== 'object') return
     const info = extractOfflineInfo(e)
-    if (!info) return false
-    await sendOfflineNotifications(info)
-    return false
+    if (!info) return
+    logger?.mark?.(`[${PLUGIN_NAME}] 捕获掉线事件：${info.qq}`)
+    sendOfflineNotifications(info)
+      .catch(err => logger?.error?.(`[${PLUGIN_NAME}] 处理掉线事件失败：${err.stack || err.message}`))
+  } catch (err) {
+    logger?.error?.(`[${PLUGIN_NAME}] 掉线事件处理异常：${err.stack || err.message}`)
   }
 }
 
-// 如果后续要接到 Yunzai 已有“发给主人掉线通知”的源码里，可调用：
+function mountOfflineEventListeners () {
+  // 热重载去重：移除上一次加载时挂的监听
+  if (Array.isArray(global.__doneQQOfflineEventHandlers)) {
+    for (const [type, fn] of global.__doneQQOfflineEventHandlers) {
+      try { global.Bot?.off?.(type, fn) } catch {}
+    }
+  }
+  global.__doneQQOfflineEventHandlers = []
+  for (const type of ['system', 'notice']) {
+    const fn = (e) => handleOfflineBusEvent(e)
+    global.__doneQQOfflineEventHandlers.push([type, fn])
+    Bot.on(type, fn)
+  }
+  logger?.mark?.(`[${PLUGIN_NAME}] 已挂载掉线事件监听（system/notice，共 ${global.__doneQQOfflineEventHandlers.length} 个）`)
+}
+
+if (typeof global.Bot?.on === 'function') {
+  mountOfflineEventListeners()
+} else {
+  // Bot 尚未就绪时兜底轮询（正常启动顺序下不会走到这里）
+  const mountTimer = setInterval(() => {
+    if (typeof global.Bot?.on === 'function') {
+      clearInterval(mountTimer)
+      mountOfflineEventListeners()
+    }
+  }, 1000)
+  setTimeout(() => clearInterval(mountTimer), 60_000)
+}
+
+// 如果后续要接到 Yunzai 已有"发给主人掉线通知"的源码里，可调用：
 // await global.DoneQQOfflineNotify({ qq: '123456789', reason: 'NapCat 已断开', raw: event, bot })
 global.DoneQQOfflineNotify = async function (payload) {
   const qq = normalizeQQ(payload?.qq || payload?.self_id || payload?.selfId)
